@@ -1,4 +1,4 @@
-## SecureReviewer → Harbor Adapter
+# SecureReviewer → Harbor Adapter
 
 ## Overview
 
@@ -47,16 +47,24 @@ The benchmark score is the mean over items (`Average BLEU score` printed by `eva
   built from `tests/Dockerfile`. The agent image holds only `patch.diff`; the only file passed from the
   agent to the verifier is the declared artifact `/workspace/review.txt`.
 - **Upstream scorer, unmodified**: the verifier image fetches `evaluate/SecureBleu.py` from the same pinned
-  commit. `tests/grade.py` parses the review with the upstream `parse_security_review` (copied verbatim
+  commit and checks its sha256 (`876f6d02…`), so a changed or truncated download fails the build. `tests/grade.py` parses the review with the upstream `parse_security_review` (copied verbatim
   from `infer/test.py`), writes a one-line `result.jsonl` and executes `SecureBleu.py` on it.
 - **Reward**: `reward = SecureBLEU / 100` for the item, so **Harbor's mean reward × 100 is the upstream
   benchmark score** (every item is weighted equally upstream too). `/logs/verifier/details.json` also holds
   the parsed review, the type match and the scorer's log.
+- **Verifier faults are errors, not scores**: upstream `SecureBleu.py` swallows exceptions (a failing section
+  scores 0, a failing item is dropped), so a broken grader could pass as a bad review. Before scoring,
+  `grade.py` checks the scorer's checksum and the NLTK resources; if that check fails, or the scorer
+  reports `Error processing` or no score, no reward file is written and Harbor records a verifier error
+  for the trial. The image build also fails if any NLTK resource is missing.
 - **Hidden reference**: the reference review exists only in the verifier image (`tests/reference.json`),
   never in the agent's container.
 - **Oracle**: writes the expert-refined reference comment (`solution/review.txt`).
 - **Parity subset**: `--split parity` generates a fixed 25-task subset (about 10%), stratified by security
-  type in proportion to its size, sampled with seed 42.
+  type in proportion to its size, sampled with seed 42. The 25 indices are committed in
+  `src/securereviewer/parity_indices.txt`, the single list both parity sides use: `--split parity` stops
+  with an error if the computed subset ever differs from it, and writes a copy to the output directory.
+  The original-side fork's `parity_indices.txt` is a byte-identical copy (`cmp` the two to check).
 - **Parity agent** (`parity/securereviewer_parity_agent.py`, `securereviewer-single-call@1.0.0`): sends the
   task instruction to the model in one Anthropic Messages API call (temperature 0, matching upstream's
   greedy decoding; `max_tokens` 2000 for the reply, where upstream caps prompt plus reply at 2,000 tokens
@@ -80,7 +88,7 @@ securereviewer/
 │   │   └── review.txt            # reference review comment
 │   └── tests/
 │       ├── Dockerfile            # verifier image: nltk 3.9.1 (+ WordNet, POS tagger) + pinned SecureBleu.py + tests
-│       ├── test.sh               # runs grade.py, always rewrites reward.json
+│       ├── test.sh               # runs grade.py; on a grader fault writes no reward (verifier error)
 │       ├── grade.py              # parse review + run upstream SecureBleu.py on this item
 │       └── reference.json        # reference fields for this item
 ```
@@ -102,6 +110,7 @@ src/securereviewer/
     ├── __init__.py
     ├── adapter.py        # download + task generation
     ├── main.py           # CLI
+    ├── parity_indices.txt  # the 25 parity items, shared with the original-side runner
     └── task-template/
         ├── task.toml
         ├── instruction.md
@@ -177,7 +186,7 @@ overlap. The API cost for all four runs was about $0.30.
 - Parity fork with the API runner: [YiDanielLu/SecureReviewer@harbor-parity](https://github.com/YiDanielLu/SecureReviewer/tree/harbor-parity)
 - Adapter PR: [harbor-framework/adapters#97](https://github.com/harbor-framework/adapters/pull/97)
 - Dataset PR: [harbor-framework/harbor-datasets#285](https://github.com/harbor-framework/harbor-datasets/pull/285)
-- Parity results (Hugging Face): [harborframework/parity-experiments#287](https://huggingface.co/datasets/harborframework/parity-experiments/discussions/287). The PR has no files yet because that dataset is over the Hub's file limit, so the full bundle is mirrored at [Daniellu88/securereviewer-parity-experiments](https://huggingface.co/datasets/Daniellu88/securereviewer-parity-experiments/tree/ce88c43725ff2da24920be8dc281e8923c3e497f/adapters/securereviewer)
+- Parity results (Hugging Face): [harborframework/parity-experiments#287](https://huggingface.co/datasets/harborframework/parity-experiments/discussions/287). The PR has no files yet because that dataset is over the Hub's file limit, so the full bundle is mirrored at [Daniellu88/securereviewer-parity-experiments](https://huggingface.co/datasets/Daniellu88/securereviewer-parity-experiments/tree/b9f89a68604c5b99a2d13df7229c26a5005f0d39/adapters/securereviewer)
 
 Reproduction. Put `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` and `DAYTONA_API_KEY` in a `.env` file.
 The Harbor side ran on Harbor 0.26.0 with its Daytona extra. It used Daytona SDK 0.233.0, because SDK
@@ -256,8 +265,11 @@ done
 ## Troubleshooting
 
 - **`UnicodeEncodeError` from `harbor` on Windows consoles:** set `PYTHONUTF8=1`.
-- **`Resource ... not found` from nltk in the verifier:** the nltk data is baked into the image under
-  `/usr/share/nltk_data`; rebuild the image if it was built from an older Dockerfile.
+- **Verifier error `NLTK resources unavailable` or `scorer checksum mismatch`:** the verifier image is
+  stale or broken. The nltk data is baked in under `/usr/share/nltk_data`; rebuild the image (e.g.
+  `--force-build`). These trials are reported as errors, never as reward 0.
+- **`Could not download .../test.jsonl`:** the adapter retries 3 times; if GitHub is unreachable,
+  download `dataset/test.jsonl` from commit `86df98bf` and pass `--data-file`.
 
 ## Citation
 

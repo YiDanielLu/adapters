@@ -11,8 +11,10 @@ from __future__ import annotations
 import json
 import random
 import shutil
-from collections import defaultdict
+import time
+import urllib.error
 import urllib.request
+from collections import defaultdict
 from pathlib import Path
 
 UPSTREAM_REPO = "SIMIAO515/SecureReviewer"
@@ -29,10 +31,16 @@ SKIPPED_TYPE = "No Issue"
 
 TEMPLATE_DIR = Path(__file__).parent / "task-template"
 
+EXPECTED_TEST_ITEMS = 300
+
 # Parity subset: ~10% of the 261 tasks, stratified by security type in proportion to its
 # size, sampled with a fixed seed so the subset is reproducible.
 PARITY_SIZE = 25
 PARITY_SEED = 42
+# The committed list of parity items (0-based lines of dataset/test.jsonl). It is the single
+# source for both sides: the original-side runner reads a byte-identical copy, and
+# `--split parity` refuses to run if the computed subset ever differs from it.
+PARITY_INDICES_FILE = Path(__file__).parent / "parity_indices.txt"
 
 
 def parity_subset(candidates: list[tuple[int, dict]], size: int = PARITY_SIZE, seed: int = PARITY_SEED) -> list[tuple[int, dict]]:
@@ -60,10 +68,45 @@ def task_id_for_index(idx: int) -> str:
 def load_test_items(data_file: Path | None = None) -> list[dict]:
     if data_file is not None:
         text = Path(data_file).read_text(encoding="utf-8")
+        source = str(data_file)
     else:
-        with urllib.request.urlopen(TEST_URL, timeout=60) as resp:
-            text = resp.read().decode("utf-8")
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
+        text = _download(TEST_URL)
+        source = TEST_URL
+    items = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            items.append(json.loads(line))
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"{source}: line {lineno} is not valid JSON ({e})") from e
+    if len(items) != EXPECTED_TEST_ITEMS:
+        raise RuntimeError(
+            f"{source}: expected {EXPECTED_TEST_ITEMS} test items, got {len(items)} "
+            "(truncated download or a different file?)"
+        )
+    return items
+
+
+def _download(url: str, attempts: int = 3) -> str:
+    """Fetch `url` with a few retries; raise a clear error that points at --data-file."""
+    last: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                return resp.read().decode("utf-8")
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = e
+            if attempt < attempts:
+                time.sleep(2 * attempt)
+    raise RuntimeError(
+        f"Could not download {url} after {attempts} attempts ({last}). "
+        "Download dataset/test.jsonl from the pinned commit yourself and pass --data-file."
+    ) from last
+
+
+def read_parity_indices(path: Path = PARITY_INDICES_FILE) -> list[int]:
+    return [int(tok) for tok in path.read_text(encoding="utf-8").split()]
 
 
 def render_diff_block(patch: str) -> str:
@@ -96,7 +139,17 @@ class SecureReviewerAdapter:
     def run(self) -> None:
         items = load_test_items(self.data_file)
         candidates = [(i, it) for i, it in enumerate(items) if it["security_type"] != SKIPPED_TYPE]
-        pool = parity_subset(candidates) if self.split == "parity" else candidates
+        if self.split == "parity":
+            pool = parity_subset(candidates)
+            computed = [i for i, _ in pool]
+            committed = read_parity_indices()
+            if computed != committed:
+                raise RuntimeError(
+                    f"Parity subset {computed} does not match the committed list "
+                    f"{PARITY_INDICES_FILE.name} {committed}; parity results would not be comparable."
+                )
+        else:
+            pool = candidates
         selected = [(i, it) for i, it in pool if self.task_ids is None or task_id_for_index(i) in self.task_ids]
         if self.limit is not None:
             selected = selected[: self.limit]
@@ -112,6 +165,11 @@ class SecureReviewerAdapter:
                 shutil.rmtree(task_dir)
             self._write_task(task_dir, idx, item)
             written += 1
+        if self.split == "parity":
+            # Same format as the committed file, so the two can be diffed directly.
+            (self.output_dir / PARITY_INDICES_FILE.name).write_text(
+                " ".join(str(i) for i, _ in pool) + "\n", encoding="utf-8", newline="\n"
+            )
         print(
             f"Wrote {written} tasks to {self.output_dir} (skipped {skipped} existing; "
             f"{len(candidates)} of {len(items)} test items have a security issue)"
