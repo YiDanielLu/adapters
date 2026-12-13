@@ -178,15 +178,25 @@ The only difference is where the review is graded: upstream `evaluate/SecureBleu
 | Agent | Model | Metric | Number of Runs | Dataset Size | Original Benchmark Performance | Harbor Adapter Performance |
 |-------|-------|--------|------------------|--------------|------------------------------|----------------------------|
 | securereviewer-single-call@1.0.0 | claude-haiku-4-5 | SecureBLEU | 2 | 25 of 261 (9.6%) | 26.1055 ± 0.1446 | 26.3495 ± 0.1436 |
+| claude-code@2.1.346 | claude-haiku-4-5 | SecureBLEU | 2 | 25 of 261 (9.6%) | N/A (Harbor only) | 17.6268 ± 0.7375 |
 
 The runs are original 25.96 and 26.25, and Harbor 26.21 and 26.49 (0 exceptions), so the run ranges
-overlap. The API cost for all four runs was about $0.30.
+overlap. The API cost for all four runs was about $0.30. The prompt is byte-identical on both sides: for
+all 50 Harbor-side trials, the logged prompt equals what the fork's `build_prompt` produces for that item.
+
+**Standard agent (claude-code).** Upstream has no agentic harness, so this is a Harbor-only run, as the
+adapter guide asks for custom-agent parity (Scenario 3): it shows that a general tool-using CLI agent can
+work the generated tasks and write `/workspace/review.txt`. Harbor's built-in `claude-code` agent
+(Claude Code 2.1.346) with `claude-haiku-4-5` ran the same 25-task subset twice: 18.36 and 16.89
+SecureBLEU, all 50 trials scored, 0 exceptions, about $7.48 in API cost (as reported by Claude Code). It
+scores below the single-call agent mainly because it answered `No Issue` on 13 of 50 reviews (score 0)
+after inspecting the diff, and matched the reference type on 19 of 50.
 
 - Original benchmark: [SIMIAO515/SecureReviewer](https://github.com/SIMIAO515/SecureReviewer) (commit `86df98bf`)
 - Parity fork with the API runner: [YiDanielLu/SecureReviewer@harbor-parity](https://github.com/YiDanielLu/SecureReviewer/tree/harbor-parity)
 - Adapter PR: [harbor-framework/adapters#97](https://github.com/harbor-framework/adapters/pull/97)
 - Dataset PR: [harbor-framework/harbor-datasets#285](https://github.com/harbor-framework/harbor-datasets/pull/285)
-- Parity results (Hugging Face): [harborframework/parity-experiments#287](https://huggingface.co/datasets/harborframework/parity-experiments/discussions/287). The PR has no files yet because that dataset is over the Hub's file limit, so the full bundle is mirrored at [Daniellu88/securereviewer-parity-experiments](https://huggingface.co/datasets/Daniellu88/securereviewer-parity-experiments/tree/b9f89a68604c5b99a2d13df7229c26a5005f0d39/adapters/securereviewer)
+- Parity results (Hugging Face): [harborframework/parity-experiments#287](https://huggingface.co/datasets/harborframework/parity-experiments/discussions/287). The PR has no files yet because that dataset is over the Hub's file limit, so the full bundle is mirrored at [Daniellu88/securereviewer-parity-experiments](https://huggingface.co/datasets/Daniellu88/securereviewer-parity-experiments/tree/5a1641bd996be5b415efa265b8dcec65dada8944/adapters/securereviewer)
 
 Reproduction. Put `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` and `DAYTONA_API_KEY` in a `.env` file.
 The Harbor side ran on Harbor 0.26.0 with its Daytona extra. It used Daytona SDK 0.233.0, because SDK
@@ -211,6 +221,12 @@ for r in 1 2; do
     -m anthropic/claude-haiku-4-5 -e daytona --env-file .env -n 4 --job-name parity-harbor-run$r
 done
 # SecureBLEU = mean reward x 100
+
+# Standard agent (Harbor side only). These runs used local Docker; see Notes & Caveats.
+for r in 1 2; do
+  harbor run -p datasets/securereviewer-parity -a claude-code -m anthropic/claude-haiku-4-5 \
+    -e docker --env-file .env -n 4 --agent-setup-timeout-multiplier 3 --job-name cc-harbor-run$r
+done
 ```
 
 ## Notes & Caveats
@@ -248,6 +264,13 @@ done
   fixed before any run, and nothing changed between runs.
 - **Harbor version.** Parity and oracle runs used Harbor 0.26.0. Daytona SDK 0.233.0 was pinned
   because SDK 2.x isn't compatible with that Harbor version.
+- **claude-code runs used local Docker, not Daytona.** Sandboxes under the Daytona key available at the
+  time could reach only an allowlist of hosts (PyPI and api.anthropic.com worked; the 2077ai endpoint and
+  example.com were reset), so Claude Code inside the sandbox could not call the model. The single-call
+  parity agent calls the API from the host, so it was not affected. The task images, verifier and
+  scoring are the same under both environments. Installing Claude Code in a bare `python:3.11-slim` image
+  sometimes exceeded Harbor's 360 s agent-setup limit on that machine; run 1 reran those trials with
+  `harbor job resume` (no model call had been made in them), and run 2 raised the limit 3×.
 - **nltk version**: upstream does not pin nltk; the image uses nltk 3.9.1 with the `wordnet`, `omw-1.4` and
   `averaged_perceptron_tagger_eng` data.
 
