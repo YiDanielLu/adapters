@@ -19,9 +19,13 @@ the paper's metric that combines BLEU-4 per section with security-keyword overla
   the benchmark score and are left out. Task ids are the 0-based line number in `test.jsonl`, e.g.
   `test-000` (registry name `securereviewer/securereviewer__test-000`).
 - **Main adaptation:** upstream, a model is prompted once per item and its output is parsed into the four
-  sections. In Harbor, an agent receives the same prompt with the diff (also at `/workspace/patch.diff`)
-  and writes the review to `/workspace/review.txt`. Grading runs the upstream `SecureBleu.py`
+  sections. In Harbor, an agent receives upstream's review prompt (the one used for the fine-tuned
+  models), the raw diff (also at `/workspace/patch.diff`) and an added output-format section, and writes
+  the review to `/workspace/review.txt`. This is not the exact prompt from the paper; see the
+  "Prompt and sampling" note under Notes & Caveats. Grading runs the upstream `SecureBleu.py`
   unmodified.
+- **Scope:** only the generation metric (SecureBLEU) is adapted. The paper's issue-detection metrics
+  (8-class precision, recall, F1 and accuracy, Table 2) are not part of this adapter.
 
 ## What is SecureReviewer?
 
@@ -106,6 +110,8 @@ src/securereviewer/
 ├── parity/
 │   ├── securereviewer_parity_agent.py   # Harbor-side single-call agent
 │   └── single_call.py                   # API call shared with the original-side runner
+├── tests/
+│   └── test_grade_mapping.py            # grader field-mapping regression tests
 └── src/securereviewer/
     ├── __init__.py
     ├── adapter.py        # download + task generation
@@ -118,6 +124,10 @@ src/securereviewer/
         ├── solution/solve.sh
         └── tests/{Dockerfile, test.sh, grade.py}
 ```
+
+Run the grader tests with `python -m unittest discover -s tests -v` from `src/securereviewer`. The
+test that replays the upstream scorer runs only when `SECUREBLEU_PY` points at a copy of `SecureBleu.py`
+and nltk is installed; otherwise it is skipped.
 
 ## Run Evaluation / Harness
 
@@ -238,21 +248,37 @@ done
   100; minimum 52.5). In the Harbor oracle run (261 trials, 0 exceptions, mean reward 0.807), every task's
   reward equals that item's maximum achievable score, computed by running `SecureBleu.py` on the reference
   review outside Harbor.
-- **`No Issue` items are excluded** (39 of 300), because SecureBLEU never scores them.
+- **`No Issue` items are excluded** (39 of 300), because SecureBLEU never scores them. Those items
+  matter only for the detection metrics, which are out of scope.
 - **Missing sections**: if a section header is missing, the section is scored as empty (upstream stores
-  `None`, which crashes `SecureBleu.py`); a missing Security type counts as `No Issue` (score 0), as in
-  `infer/test.py`. An empty or missing `review.txt` scores 0.
+  `None`, which crashes `SecureBleu.py`). A missing **or empty** Security type counts as `No Issue`
+  (score 0). An empty or missing `review.txt` scores 0. Upstream's `infer/test.py` maps only a missing
+  type to `No Issue` and keeps an empty one as `""`; `SecureBleu.py` then treats the row as a single
+  text and copies the reference comment into it, so a review with an empty type line can score well
+  above 0 (63.86 instead of 0 on `test-004`). The parity runner had the same gap and was corrected on
+  2026-12-17 (fork commit `68aedea`). Rebuilding both original parity runs from their saved raw
+  responses gives byte-identical results (no response had an empty type), so the parity numbers are
+  unchanged. Regression tests: `tests/test_grade_mapping.py` here and `infer/test_row_mapping.py` in the
+  fork.
 - `Error State Management` has no type-specific keyword list in `SecureBleu.py` (its list is named
   `State Management`), so only the common keywords count for those 46 items. This is upstream behaviour
   and is kept.
 - **Parity runner (new code).** Upstream's `infer/test.py` only runs its fine-tuned local models, so the
   parity fork adds `infer/test_api.py`. It reuses upstream's review prompt text, `parse_security_review`
-  and field mapping, and calls an API model instead of `model.generate`.
+  and field mapping (except the empty-type fix above), and calls an API model instead of
+  `model.generate`.
 - **Parity prompt.** The parity prompt is the task instruction: upstream's review prompt, the raw
   unified diff in a fenced block (upstream feeds its models a `<add>/<del>/<keep>` encoding), and an
   output-format section listing the 7 types and the `Security type:/Description:/Impact:/Advice:`
   layout. The fine-tuned models learned that layout from training data, but a general chat model needs
   to be told it, or the parser finds no sections. Both parity sides use this exact prompt.
+- **Prompt and sampling differ from the paper's general-LLM setup.** For general LLMs such as GPT-4o
+  and Claude, upstream uses the "General LLMs instructions" template in `infer/prompt.md` (JSON
+  output), and the paper samples them with temperature 0.7, top_p 0.7 and frequency_penalty 0.5, reporting
+  the mean ± std of 3 runs (Section 3.3). This adapter instead uses the fine-tuned-model prompt plus the
+  format section above, the raw diff instead of the `<add>/<del>/<keep>` encoding, and temperature 0.
+  Harbor scores are therefore not directly comparable to the paper's general-LLM rows. Parity still
+  holds, because both sides use the same prompt, model and settings.
 - **Parity model.** `claude-haiku-4-5` was used because `claude-haiku-5-5` rejects the `temperature`
   parameter. Even at temperature 0, API outputs vary slightly from run to run, which is the spread seen
   in the parity runs.
